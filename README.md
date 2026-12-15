@@ -8,5 +8,6 @@ Läuft komplett im Browser; Favoriten werden nur auf dem jeweiligen Gerät gespe
 - Kartendaten © [OpenStreetMap](https://www.openstreetmap.org/copyright)-Mitwirkende (ODbL)
 - Routenberechnung: [BRouter](https://brouter.de) (öffentlicher Server)
 - Ortssuche: [Photon](https://photon.komoot.io) von komoot
+- Orte für „Besonderheiten“ (Windrad, Kanal, Burg …): [Overpass API](https://overpass-api.de) mit Ersatzservern
 - Adressindex (`adressen.json`): Gebäudedaten LoD2 der Bayerischen Vermessungsverwaltung, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.de)
 - Bibliotheken: [Leaflet](https://leafletjs.com), [Motion](https://motion.dev)

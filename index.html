@@ -2484,7 +2484,11 @@ class RouteError extends Error {}
 // Darum: höchstens 3 gleichzeitig und ein festes Kontingent pro Klick auf „Routen erstellen“.
 const ROUTE_SLOTS = 3;
 const routeBudget = { left: Infinity, blocked: false };
-const STOP = /nicht erreichbar|Zeitüberschreitung|ausgelastet|Kontingent/;
+const STOP = /nicht erreichbar|Zeitüberschreitung|ausgelastet|Kontingent|Abgebrochen/;
+// Sind genug gute Varianten da, werden wartende und laufende Anfragen abgebrochen
+const routeAbort = { stop: false, ctrls: new Set() };
+function stopRoutes() { routeAbort.stop = true; routeAbort.ctrls.forEach(c => c.abort()); }
+function resetRoutes() { routeAbort.stop = false; routeAbort.strictOk = false; routeAbort.ctrls.clear(); }
 // Zusätzlich ein eigenes Kontingent (auch über Neuladen hinweg), deutlich unter dem des Servers:
 // gemessen sperrt er nach ca. 28 schnellen Anfragen bzw. nach 41 Anfragen im 2-s-Takt.
 // Ein Klick darf bis zu 30 Anfragen nutzen (Qualität vor Tempo); was über das Kontingent hinausgeht, läuft gleichmäßig nach.
@@ -2506,31 +2510,40 @@ let cooldownUntil = 0;
 async function rateGate() {
   for (;;) {
     const b = bucketNow();
+    if (routeAbort.stop) throw new RouteError('Abgebrochen');
     const wait = Math.max(b.t >= 1 ? 0 : (1 - b.t) / RATE_PER_MIN * 60000, cooldownUntil - Date.now());
     if (wait <= 0) { b.t -= 1; store.set('bucket', b); return; }
     await sleep(Math.min(wait + 50, 1000));
   }
 }
 async function routeSlot(fn) {
+  if (routeAbort.stop) throw new RouteError('Abgebrochen');
   if (routeActive >= ROUTE_SLOTS) await new Promise(r => routeQueue.push(r));
-  routeActive++;
-  try { await rateGate(); return await fn(); } finally { routeActive--; routeQueue.length && routeQueue.shift()(); }
+  else routeActive++;
+  try {
+    await rateGate();
+    return await fn();
+  } finally {
+    if (routeQueue.length) routeQueue.shift()(); else routeActive--;   // der Platz geht direkt an den nächsten Wartenden
+  }
 }
 
 async function brouter(pts, opts, retried = false, busyTries = 0) {
+  if (routeAbort.stop) throw new RouteError('Abgebrochen');
   if (routeBudget.blocked) throw new RouteError('Routing-Server ausgelastet');
   if (routeBudget.left-- <= 0) throw new RouteError('Kontingent für diesen Durchgang aufgebraucht');
   const pid = await profileId(state.mode, opts, retried);
   const lonlats = pts.map(p => `${p.lon.toFixed(6)},${p.lat.toFixed(6)}`).join('|');
   const txt = await routeSlot(async () => {
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 100000);
+    routeAbort.ctrls.add(ctrl);
+    const t = setTimeout(() => ctrl.abort(), 60000);
     try {
       const r = await fetch(`${BROUTER}?lonlats=${lonlats}&profile=${pid}&alternativeidx=0&format=geojson${opts.nogos ? '&nogos=' + opts.nogos : ''}`, { signal: ctrl.signal });
       return await r.text();
     } catch (e) {
-      throw new RouteError(e.name === 'AbortError' ? 'Zeitüberschreitung beim Routing' : 'Routing-Server nicht erreichbar');
-    } finally { clearTimeout(t); }
+      throw new RouteError(e.name === 'AbortError' ? (routeAbort.stop ? 'Abgebrochen' : 'Zeitüberschreitung beim Routing') : 'Routing-Server nicht erreichbar');
+    } finally { clearTimeout(t); routeAbort.ctrls.delete(ctrl); }
   });
   if (!txt.trim().startsWith('{')) {
     if (/retry later|too many|busy|overload/i.test(txt)) {
@@ -2717,9 +2730,14 @@ function remember(variants) {
 // Laufen: erst strikt (nur befestigt), bei unmöglicher Route mit dem nachsichtigeren Profil.
 async function routeVia(pts, ro) {
   try {
-    return await brouter(pts, ro);
+    const r = await brouter(pts, ro);
+    routeAbort.strictOk = true;
+    return r;
   } catch (e) {
     if (state.mode !== 'laufen' || !(e instanceof RouteError) || STOP.test(e.message)) throw e;
+    // Klappt das strenge Profil sonst in dieser Gegend, liegt der Fehler an dieser Form (der Server bricht zu aufwendige
+    // Suchen ab): dann gleich eine neue Form probieren, statt eine weitere Anfrage mit dem nachsichtigen Profil zu verbrauchen
+    if (routeAbort.strictOk && /watchdog/i.test(e.message)) throw e;
     return brouter(pts, { ...ro, lenient: true });
   }
 }
@@ -2868,7 +2886,7 @@ async function buildCandidate(theta, seed, lo, hi, ro, idx = 0) {
     if (need > target) target = Math.min(hi, need);
   }
   // Umwegfaktor aus früheren Routen gelernt: so passt die Länge meist schon beim ersten Versuch
-  const learned = store.get('detour', {});
+  const learned = store.get('detour2', {});
   // pro Startpunkt (auf etwa 1 km gerundet) gelernt: um einen Stadtkern herum braucht es andere Werte als am Ortsrand
   const dkey = [state.mode, state.shape, state.start.lat.toFixed(2), state.start.lon.toFixed(2)].join(':');
   let detour = Math.min(2.2, Math.max(1.0, learned[dkey] || m.detour)), best = null, lastErr = null, reseed = 0;
@@ -2884,11 +2902,14 @@ async function buildCandidate(theta, seed, lo, hi, ro, idx = 0) {
       const { route, pts, spur } = await removeSpurs(await routeVia(pts0, ro), pts0, ro, lo * 1000);
       const km = route.length / 1000;
       const miss = km < lo ? lo - km : km > hi ? km - hi : 0;
-      if (!spur && pts === pts0 && !fixed.length) {
-        const seen = Math.min(2.2, Math.max(1.0, detour * (km / target)));
-        const all = store.get('detour', {});
-        all[dkey] = all[dkey] ? all[dkey] * 0.7 + seen * 0.3 : seen;
-        store.set('detour', all);
+      // Nur aus brauchbaren Versuchen lernen: eine viel zu kurze oder lange Runde würde den Wert für alle künftigen
+      // Runden verfälschen. Ein einzelner Versuch ändert ihn höchstens um 15 %.
+      if (!spur && pts === pts0 && !fixed.length && Math.abs(km / target - 1) < 0.35) {
+        const learnedAll = store.get('detour2', {});
+        const old = learnedAll[dkey] || m.detour;
+        const seen = Math.min(old * 1.15, Math.max(old / 1.15, detour * (km / target)));
+        learnedAll[dkey] = Math.min(2.2, Math.max(1.0, old * (learnedAll[dkey] ? 0.7 : 0.5) + seen * (learnedAll[dkey] ? 0.3 : 0.5)));
+        store.set('detour2', learnedAll);
       }
       // Sicherheitsnetz: führt die Route trotz Sperrzone durch einen Stadtkern, gilt sie als unbrauchbar
       const core = touchesCore(route, ro.cores || []);
@@ -2916,12 +2937,13 @@ async function buildCandidate(theta, seed, lo, hi, ro, idx = 0) {
   return best;
 }
 
-// Richtungen für count Kandidaten: gleichmäßig verteilt mit Zufall, oder um die gewählte Himmelsrichtung
-function randomThetas(count) {
+// Richtung des i-ten Kandidaten: ohne Vorgabe springt sie immer um den „goldenen Winkel“ weiter, so liegen auch die
+// ersten drei weit auseinander, egal wie viele danach noch folgen. Mit gewählter Richtung streut sie um diese.
+function candidateThetas(count) {
   const deg = Math.PI / 180;
   const base = state.dir === 'any' ? Math.random() * 360 : state.dir;
   return Array.from({ length: count }, (_, i) => state.dir === 'any'
-    ? (base + i * 360 / count + (Math.random() - 0.5) * 360 / count * 0.6) * deg
+    ? (base + i * 137.508 + (Math.random() - 0.5) * 24) * deg
     : (base + (Math.random() - 0.5) * (state.shape === 'oab' ? 40 : 70)) * deg);
 }
 
@@ -2988,9 +3010,10 @@ async function generate() {
   await coresReady;
   const [lo, hi] = rangeFor(state.mode);
   const ro = routeOpts();
-  // Etwas mehr Kandidaten als gezeigt werden, damit genug verschiedene dabei sind
-  const count = state.hills === 'hilly' ? 6 : 5;
-  const thetas = randomThetas(count);
+  // Es laufen immer so viele Kandidaten gleichzeitig, wie der Server Plätze hat. Sind noch keine drei guten Varianten
+  // da, startet jeder fertige durch einen neuen. Gebremst wird nur vom Kontingent des Klicks (siehe CLICK_REQUESTS).
+  const maxCands = 14;
+  const thetas = candidateThetas(maxCands);
   const CLICK_REQUESTS = 30;   // Qualität vor Tempo: genug Versuche für drei saubere Varianten
   routeBudget.left = CLICK_REQUESTS;
   routeBudget.blocked = false;
@@ -3021,29 +3044,46 @@ async function generate() {
     }
   }
   setStatus('Berechne Varianten …');
-  const results = await Promise.allSettled(thetas.map((th, i) => buildCandidate(th, Math.floor(Math.random() * 2 ** 31), lo, hi, ro, i)));
-  let all = results.filter(r => r.status === 'fulfilled').map(r => r.value);
-  const errors = results.filter(r => r.status === 'rejected').map(r => r.reason);
   const skip = skipFor((lo + hi) / 2);
   const hist = historyFor(state.mode, state.shape, state.start);
   const prep = v => {
     v.cells = routeCells(v.route.coords, state.start, skip);
     v.simHist = Math.max(0, ...hist.map(h => overlap(v.cells, h)));
   };
-  all.forEach(prep);
+  // Sobald drei saubere, verschiedene Varianten da sind, werden die übrigen Anfragen abgebrochen: das spart Zeit
+  // und Kontingent. Gilt eine Vorliebe (Höhenmeter, Dunkelheit), darf es etwas mehr Auswahl sein, weil dann die
+  // Bewertung entscheidet, welche drei gezeigt werden.
+  resetRoutes();
+  const all = [], errors = [];
+  const minDone = state.hills !== 'any' || ro.dark ? 4 : 3;
+  let launched = 0, running = 0, halted = false, finish;
+  const finished = new Promise(r => { finish = r; });
+  const launch = () => {
+    const i = launched++;
+    running++;
+    buildCandidate(thetas[i], Math.floor(Math.random() * 2 ** 31), lo, hi, ro, i).then(
+      v => {
+        if (routeAbort.stop || stale()) return;
+        prep(v); all.push(v);
+        const n = pickVariants(all, ro, false).length;
+        if (n >= 3 && all.length >= minDone) { stopRoutes(); finish(); }
+        else if (n > 0 && n < 3) setStatus(`Berechne Varianten … ${n} von 3 gefunden`);
+      },
+      e => {
+        if (routeAbort.stop) return;
+        errors.push(e);
+        if (e instanceof RouteError && (STOP.test(e.message) || e.message === 'Profil veraltet')) halted = true;   // Server gesperrt, Kontingent leer oder Profil alt: nichts mehr nachstarten
+      }
+    ).finally(() => { running--; fill(); });
+  };
+  const fill = () => {
+    if (stale()) stopRoutes();
+    while (!routeAbort.stop && !halted && running < ROUTE_SLOTS && launched < maxCands && routeBudget.left >= 3) launch();
+    if (!running) finish();
+  };
+  fill();
+  await finished;
   let list = pickVariants(all, ro, false);
-  // Weniger als drei gute? Mit dem restlichen Kontingent dieses Klicks nachrechnen (ohne zusätzliche Wartezeit)
-  for (let extra = 0; list.length < 3 && routeBudget.left > 0 && extra < 12 && !stale(); extra++) {
-    try {
-      const v = await buildCandidate(randomThetas(1)[0], Math.floor(Math.random() * 2 ** 31), lo, hi, ro, count + extra);
-      prep(v);
-      all.push(v);
-      list = pickVariants(all, ro, false);
-    } catch (e) {
-      errors.push(e);
-      if (e instanceof RouteError && STOP.test(e.message)) break;
-    }
-  }
   // Start, Sportart oder Optionen wurden während der Berechnung geändert: alte Ergebnisse nicht zeigen
   if (stale()) {
     setBusy(false);
@@ -3413,7 +3453,7 @@ async function loadFromHash() {
   if (!map.hasLayer(startMarker)) startMarker.addTo(map);
   renderStart();
   const wps = [state.start, ...pts.map(([lat, lon]) => ({ lat, lon })), state.start];
-  routeBudget.left = 4; routeBudget.blocked = false;
+  routeBudget.left = 4; routeBudget.blocked = false; resetRoutes();
   setBusy(true);
   try {
     await coresReady;
